@@ -23,7 +23,6 @@ def screen_to_world(sx, sy):
     return x, y
 
 def dab_radius(index):
-    """Deterministic pseudo-random radius from sequential index."""
     h = index * 2654435761
     h ^= (h >> 16)
     h *= 0x45d9f3b
@@ -38,12 +37,6 @@ def bezier(t, p0, h0, h1, p1):
         mt**3*p0[0] + 3*mt**2*t*h0[0] + 3*mt*t**2*h1[0] + t**3*p1[0],
         mt**3*p0[1] + 3*mt**2*t*h0[1] + 3*mt*t**2*h1[1] + t**3*p1[1],
     )
-
-def bezier_tangent(t, p0, h0, h1, p1):
-    mt = 1.0 - t
-    tx = 3*mt**2*(h0[0]-p0[0]) + 6*mt*t*(h1[0]-h0[0]) + 3*t**2*(p1[0]-h1[0])
-    ty = 3*mt**2*(h0[1]-p0[1]) + 6*mt*t*(h1[1]-h0[1]) + 3*t**2*(p1[1]-h1[1])
-    return (tx, ty)
 
 def build_curve(p0, h0, h1, p1, steps=2000):
     pts = [bezier(i/steps, p0, h0, h1, p1) for i in range(steps+1)]
@@ -69,6 +62,37 @@ def arc_to_pos(s, pts, arc):
     y = pts[lo-1][1] + t * (pts[lo][1] - pts[lo-1][1])
     return (x, y)
 
+def find_s_at_exact_dist(last_pos, required_dist, s_min, s_max, pts, arc, iters=48):
+    """
+    Binary search for arc parameter s in [s_min, s_max] such that
+    euclidean dist from last_pos to arc_to_pos(s) == required_dist.
+    Returns s, pos or None if dist at s_max is still less than required.
+    """
+    pos_max = arc_to_pos(s_max, pts, arc)
+    d_max = math.hypot(pos_max[0] - last_pos[0], pos_max[1] - last_pos[1])
+    if d_max < required_dist:
+        return None, None  # doesn't reach required dist on this segment
+
+    pos_min = arc_to_pos(s_min, pts, arc)
+    d_min = math.hypot(pos_min[0] - last_pos[0], pos_min[1] - last_pos[1])
+    if d_min >= required_dist:
+        # Already past required dist at s_min — place at s_min
+        return s_min, pos_min
+
+    lo, hi = s_min, s_max
+    for _ in range(iters):
+        mid = (lo + hi) * 0.5
+        pos = arc_to_pos(mid, pts, arc)
+        d = math.hypot(pos[0] - last_pos[0], pos[1] - last_pos[1])
+        if d < required_dist:
+            lo = mid
+        else:
+            hi = mid
+
+    s = (lo + hi) * 0.5
+    pos = arc_to_pos(s, pts, arc)
+    return s, pos
+
 def smooth_joint_handle(p_joint, h_incoming):
     return [
         2.0 * p_joint[0] - h_incoming[0],
@@ -80,83 +104,62 @@ def draw_circle_dab(x, y, r, color):
     sr = r * cam_zoom * W
     rl.draw_circle(int(sx), int(sy), max(sr, 1.0), color)
 
-def draw_dabs_on_curve(p0, h0, h1, p1, color, start_index=0, gap_remaining=0.0, last_r=None):
+def draw_dabs_on_curve(p0, h0, h1, p1, color,
+                       start_index=0,
+                       s_on_segment=0.0,   # where on THIS segment we start searching
+                       last_pos=None,      # world pos of last placed dab
+                       last_r=None):
     """
-    Place circles along curve with exact spacing.
-    
-    gap_remaining: arc distance still needed before placing next dab
-                   (carry-over from previous segment's last dab)
-    last_r:        radius of the last placed dab from previous segment
-                   (needed to compute exact gap for first dab here)
-    start_index:   sequential dab index for deterministic radius
-    
-    Returns (next_start_index, gap_remaining, last_r)
+    Spacing constraint: euclidean dist between consecutive dab centers
+    == (r_a + r_b) * SPACING  (exact, via binary search)
+
+    Returns: (next_index, s_on_segment_out, last_pos, last_r)
+      s_on_segment_out: arc position on THIS segment where we stopped
+                        (caller passes as s_on_segment to next segment,
+                         but next segment starts at 0 so caller must handle offset)
     """
     pts, arc = build_curve(p0, h0, h1, p1)
     total_arc = arc[-1]
 
     idx = start_index
-    placed = []  # (arc_s, radius)
+    cur_s = s_on_segment  # where we are on this segment
 
     if last_r is None:
-        # Very first dab ever — place at s=0
+        # Very first dab — place at cur_s (== 0)
         r0 = dab_radius(idx)
-        placed.append((0.0, r0))
+        pos = arc_to_pos(0.0, pts, arc)
+        draw_circle_dab(pos[0], pos[1], r0, color)
+        last_r = r0
+        last_pos = pos
         cur_s = 0.0
-        cur_r = r0
-        idx += 1
-    else:
-        # gap_remaining is how much arc we still need to consume
-        # before placing the next dab (already accounts for last_r + next_r)*SPACING
-        # But next_r is unknown — we know gap_remaining = (last_r + r_next)*SPACING - consumed_so_far
-        # gap_remaining was stored as: needed = (last_r + r_next)*SPACING - leftover_arc_of_prev_seg
-        # Since r_next = dab_radius(idx) is deterministic, we can compute exactly:
-        r_next = dab_radius(idx)
-        # The full required gap between last center and this center:
-        full_gap = (last_r + r_next) * SPACING
-        # gap_remaining = full_gap - arc_already_consumed_in_prev_seg
-        # So this dab goes at: s = full_gap - (full_gap - gap_remaining) = gap_remaining
-        # Wait — gap_remaining IS the remaining arc needed from start of this segment.
-        s0 = gap_remaining  # arc position of first dab on this segment
-
-        if s0 > total_arc:
-            # Doesn't fit on this segment at all
-            new_gap = gap_remaining - total_arc
-            return idx, new_gap, last_r
-
-        placed.append((s0, r_next))
-        cur_s = s0
-        cur_r = r_next
         idx += 1
 
-    # Place subsequent dabs
     while True:
         r_next = dab_radius(idx)
-        next_s = cur_s + (cur_r + r_next) * SPACING
-        if next_s > total_arc:
+        required_dist = (last_r + r_next) * SPACING
+
+        s_found, pos_found = find_s_at_exact_dist(
+            last_pos, required_dist,
+            s_min=cur_s,
+            s_max=total_arc,
+            pts=pts, arc=arc
+        )
+
+        if s_found is None:
+            # Dab doesn't fit on remaining segment
             break
-        placed.append((next_s, r_next))
-        cur_s = next_s
-        cur_r = r_next
+
+        draw_circle_dab(pos_found[0], pos_found[1], r_next, color)
+        last_r = r_next
+        last_pos = pos_found
+        cur_s = s_found
         idx += 1
 
-    # Draw
-    for s, r in placed:
-        px, py = arc_to_pos(s, pts, arc)
-        draw_circle_dab(px, py, r, color)
+    # Return how far along this segment we got (as remaining arc from end)
+    # Next segment needs to know: last_pos and last_r are the key state.
+    # s_on_segment for next segment is 0 (it's a new curve), but last_pos carries over.
+    return idx, last_pos, last_r
 
-    # Compute exact gap_remaining for next segment
-    if placed:
-        last_s, last_r_placed = placed[-1]
-        # Next dab index is idx; its radius is deterministic
-        r_next = dab_radius(idx)
-        full_gap = (last_r_placed + r_next) * SPACING
-        arc_consumed = total_arc - last_s
-        gap_remaining_out = full_gap - arc_consumed
-        # gap_remaining_out > 0: need that much more arc before placing dab idx
-        return idx, max(gap_remaining_out, 0.0), last_r_placed
-    else:
-        return idx, gap_remaining - total_arc, last_r
 
 def draw_handle_line(a, b):
     ax, ay = world_to_screen(*a)
@@ -239,17 +242,17 @@ def main():
         rl.begin_drawing()
         rl.clear_background(rl.Color(18, 18, 28, 255))
 
-        next_idx, gap, last_r = draw_dabs_on_curve(
+        next_idx, last_pos, last_r = draw_dabs_on_curve(
             P0, H0, H1, P1, DAB1_COLOR,
-            start_index=0, gap_remaining=0.0, last_r=None
+            start_index=0, s_on_segment=0.0, last_pos=None, last_r=None
         )
         draw_dabs_on_curve(
             P1, H2, H3, P3, DAB2_COLOR,
-            start_index=next_idx, gap_remaining=gap, last_r=last_r
+            start_index=next_idx, s_on_segment=0.0,
+            last_pos=last_pos, last_r=last_r
         )
 
         draw_sync_marker(P1)
-
         draw_handle_line(P0, H0)
         draw_handle_line(P1, H1)
         draw_handle_line(P1, H2)
@@ -263,7 +266,7 @@ def main():
 
         rl.draw_text(b"LMB drag  |  RMB pan  |  Scroll zoom", 14, 14, 22, rl.RAYWHITE)
         rl.draw_text(b"green = auto smooth handle (C1)", 14, 42, 18, rl.Color(80, 255, 120, 200))
-        rl.draw_text(f"spacing={SPACING:.2f}  idx={next_idx}  gap={gap:.5f}".encode(),
+        rl.draw_text(f"spacing={SPACING:.2f}  idx={next_idx}".encode(),
                      14, 66, 18, rl.Color(200, 200, 200, 200))
         rl.end_drawing()
 
