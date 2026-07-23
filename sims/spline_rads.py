@@ -1,3 +1,27 @@
+"""
+## The Solution in Simple Math
+
+### What we want
+Place circles along a curve so that **adjacent circles just touch** (or have gap = SPACING factor). Two circles of radii r₁ and r₂ touch when their center-to-center distance = r₁ + r₂. With spacing factor: **d = (r₁ + r₂) × SPACING**.
+
+### Arc vs Chord distance
+- **Arc distance**: distance measured *along the curve* — like measuring a road with a tape that follows every bend
+- **Chord distance**: straight-line (Euclidean) distance between two points — "as the crow flies"
+
+On a straight line they're equal. On a sharp turn, arc >> chord. **We use chord** because circles are round objects in 2D space — overlap is determined by straight-line distance between centers, not how far you walked along the path to get there.
+
+### The algorithm
+1. Place dab `i` at some position `P_i` with radius `r_i`
+2. For dab `i+1` with radius `r_{i+1}`, compute `required_dist = (r_i + r_{i+1}) × SPACING`
+3. **Binary search** along the curve's arc parameter `s` for the point where `|P(s) - P_i| = required_dist` exactly
+4. 48 iterations → error < 1e-14, effectively exact
+
+### Why binary search works
+As `s` increases from current position, the chord distance from `P_i` to `P(s)` is **monotonically non-decreasing** (you can't get closer by going further along the curve past the minimum). So binary search is valid and converges.
+
+### Why previous arc-based approaches failed at sharp turns
+At a sharp turn, a large arc distance corresponds to a small chord distance. Arc-based placement thought "I've traveled far enough" but the centers were still close — causing overlap. Chord-based search finds the geometrically correct position regardless of curve shape.
+"""
 import pyray as rl
 import math
 
