@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebGPU Quads</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; font-family: monospace; color: #ccc; }
+canvas { display: block; }
+#info { margin-top: 8px; font-size: 14px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="900" height="700"></canvas>
+<div id="info">A = +1000 quads &nbsp; D = -1000 quads &nbsp; ESC = quit</div>
+
+<script>
+const SHADER = `
+struct Quad {
+    pos   : vec2f,
+    size  : vec2f,
+    color : vec4f,
+};
+
+@group(0) @binding(0) var<storage, read> quads : array<Quad>;
+
+struct VOut {
+    @builtin(position) pos : vec4f,
+    @location(0)       col : vec4f,
+};
+
+const CORNERS = array<vec2f, 6>(
+    vec2f(-1,  1), vec2f( 1,  1), vec2f(-1, -1),
+    vec2f(-1, -1), vec2f( 1,  1), vec2f( 1, -1),
+);
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index)   vi : u32,
+    @builtin(instance_index) ii : u32,
+) -> VOut {
+    let q  = quads[ii];
+    let p  = q.pos + CORNERS[vi] * q.size;
+    var out : VOut;
+    out.pos = vec4f(p, 0.0, 1.0);
+    out.col = q.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4f {
+    return in.col;
+}
+`;
+
+const MAX_QUADS   = 200000;
+const QUAD_STRIDE = 8; // floats: px, py, sx, sy, r, g, b, a
+
+const COLORS = [
+    [0.95, 0.27, 0.27],
+    [0.27, 0.62, 0.95],
+    [0.35, 0.85, 0.55],
+    [0.95, 0.75, 0.25],
+    [0.75, 0.35, 0.95],
+    [0.95, 0.55, 0.25],
+    [0.25, 0.85, 0.85],
+    [0.95, 0.35, 0.75],
+];
+
+// flat typed arrays — one allocation, no GC pressure
+const quadData = new Float32Array(MAX_QUADS * QUAD_STRIDE);
+const quadVel  = new Float32Array(MAX_QUADS * 2);
+let   quadCount = 0;
+
+function addQuads(n = 1000) {
+    n = Math.min(n, MAX_QUADS - quadCount);
+    if (n <= 0) return;
+    for (let i = 0; i < n; i++) {
+        const base = (quadCount + i) * QUAD_STRIDE;
+        const vbase = (quadCount + i) * 2;
+        const c = COLORS[Math.floor(Math.random() * COLORS.length)];
+        quadData[base + 0] = Math.random() * 1.90 - 0.95;
+        quadData[base + 1] = Math.random() * 1.90 - 0.95;
+        quadData[base + 2] = Math.random() * 0.10 + 0.02;
+        quadData[base + 3] = Math.random() * 0.08 + 0.02;
+        quadData[base + 4] = c[0];
+        quadData[base + 5] = c[1];
+        quadData[base + 6] = c[2];
+        quadData[base + 7] = Math.random() * 0.09 + 0.01;
+        const speed = Math.random() * 0.3 + 0.1;
+        const angle = Math.random() * Math.PI * 2;
+        quadVel[vbase + 0] = Math.cos(angle) * speed;
+        quadVel[vbase + 1] = Math.sin(angle) * speed;
+    }
+    quadCount += n;
+    console.log("quads:", quadCount);
+}
+
+function removeQuads(n = 1000) {
+    quadCount = Math.max(0, quadCount - n);
+    console.log("quads:", quadCount);
+}
+
+function updateQuads(dt) {
+    for (let i = 0; i < quadCount; i++) {
+        const b  = i * QUAD_STRIDE;
+        const vb = i * 2;
+        const sx = quadData[b + 2];
+        const sy = quadData[b + 3];
+        let px = quadData[b + 0] + quadVel[vb + 0] * dt;
+        let py = quadData[b + 1] + quadVel[vb + 1] * dt;
+
+        if (px + sx > 1.0)  { quadVel[vb + 0] *= -1; px =  1.0 - sx; }
+        if (px - sx < -1.0) { quadVel[vb + 0] *= -1; px = -1.0 + sx; }
+        if (py + sy > 1.0)  { quadVel[vb + 1] *= -1; py =  1.0 - sy; }
+        if (py - sy < -1.0) { quadVel[vb + 1] *= -1; py = -1.0 + sy; }
+
+        quadData[b + 0] = px;
+        quadData[b + 1] = py;
+    }
+}
+
+async function main() {
+    if (!navigator.gpu) {
+        document.getElementById('info').textContent = "WebGPU not supported in this browser.";
+        return;
+    }
+
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+    const device  = await adapter.requestDevice();
+
+    const canvas  = document.getElementById('c');
+    const context = canvas.getContext('webgpu');
+    const fmt     = navigator.gpu.getPreferredCanvasFormat();
+
+    context.configure({ device, format: fmt, alphaMode: 'opaque' });
+
+    const shaderModule = device.createShaderModule({ code: SHADER });
+
+    const bgl = device.createBindGroupLayout({
+        entries: [{
+            binding:    0,
+            visibility: GPUShaderStage.VERTEX,
+            buffer:     { type: 'read-only-storage' },
+        }]
+    });
+
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+
+    const pipeline = device.createRenderPipeline({
+        layout: pipelineLayout,
+        vertex:   { module: shaderModule, entryPoint: 'vs_main' },
+        fragment: {
+            module:  shaderModule,
+            entryPoint: 'fs_main',
+            targets: [{
+                format: fmt,
+                blend: {
+                    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+                    alpha: { srcFactor: 'one',       dstFactor: 'one-minus-src-alpha', operation: 'add' },
+                },
+            }],
+        },
+        primitive: { topology: 'triangle-list' },
+    });
+
+    const BUFFER_BYTES = MAX_QUADS * QUAD_STRIDE * 4;
+
+    const storageBuf = device.createBuffer({
+        size:  Math.max(BUFFER_BYTES, 64),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    const bindGroup = device.createBindGroup({
+        layout: bgl,
+        entries: [{
+            binding:  0,
+            resource: { buffer: storageBuf, offset: 0, size: BUFFER_BYTES },
+        }],
+    });
+
+    // timing
+    let lastTime  = performance.now() / 1000;
+    let fpsTime   = lastTime;
+    let fpsFrames = 0;
+    const infoEl  = document.getElementById('info');
+
+    addQuads(1000);
+
+    function frame() {
+        const now = performance.now() / 1000;
+        const dt  = now - lastTime;
+        lastTime  = now;
+
+        fpsFrames++;
+        if (now - fpsTime >= 0.5) {
+            const fps = fpsFrames / (now - fpsTime);
+            infoEl.textContent =
+                `${fps.toFixed(0)} FPS  |  ${quadCount.toLocaleString()} quads  |  A=+1000  D=-1000  ESC=quit`;
+            fpsTime   = now;
+            fpsFrames = 0;
+        }
+
+        updateQuads(dt);
+
+        if (quadCount > 0) {
+            device.queue.writeBuffer(
+                storageBuf, 0,
+                quadData.buffer, 0,
+                quadCount * QUAD_STRIDE * 4
+            );
+        }
+
+        const view    = context.getCurrentTexture().createView();
+        const encoder = device.createCommandEncoder();
+        const rp = encoder.beginRenderPass({
+            colorAttachments: [{
+                view,
+                loadOp:     'clear',
+                storeOp:    'store',
+                clearValue: { r: 0.08, g: 0.08, b: 0.10, a: 1.0 },
+            }],
+        });
+        rp.setPipeline(pipeline);
+        rp.setBindGroup(0, bindGroup);
+        if (quadCount > 0) rp.draw(6, quadCount);
+        rp.end();
+        device.queue.submit([encoder.finish()]);
+
+        requestAnimationFrame(frame);
+    }
+
+    requestAnimationFrame(frame);
+
+    document.addEventListener('keydown', e => {
+        if      (e.key === 'a' || e.key === 'A') addQuads(1000);
+        else if (e.key === 'd' || e.key === 'D') removeQuads(1000);
+        else if (e.key === 'Escape')             window.close();
+    });
+}
+
+main();
+</script>
+</body>
+</html>
